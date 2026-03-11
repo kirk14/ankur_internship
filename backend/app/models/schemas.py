@@ -2,7 +2,7 @@ from pydantic import BaseModel, Field
 from typing import List
 from datetime import datetime
 
-# --- Database Models ---
+
 class ProctorViolation(BaseModel):
     violation_type: str
     timestamp: datetime = Field(default_factory=datetime.utcnow)
@@ -13,7 +13,7 @@ class UserSession(BaseModel):
     history: List[dict] = []
     violations: List[ProctorViolation] = []
 
-# --- API Request Models ---
+
 class GenerateRequest(BaseModel):
     pdf_text_content: str
     user_id: str

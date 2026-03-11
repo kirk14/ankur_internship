@@ -3,4 +3,4 @@ from app.core.config import settings
 
 client = AsyncIOMotorClient(settings.mongo_uri)
 db = client.diagnostic_db
-sessions_collection = db.UserSession
+sessions_collection = db.sessions

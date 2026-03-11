@@ -1,15 +1,18 @@
 import { useEffect, useState, useRef } from 'react';
 import * as tf from '@tensorflow/tfjs';
 import * as faceLandmarksDetection from '@tensorflow-models/face-landmarks-detection';
+import { logSessionPenalty } from '../services/api'; // Import added here
 
 export const useGazeTracker = (userId) => {
     const [gazeViolations, setGazeViolations] = useState(0);
     const [isTracking, setIsTracking] = useState(false);
     const videoRef = useRef(null);
     const detectorRef = useRef(null);
-    const lastLoggedRef = useRef(0); // Ref to track cooldown across renders
+    const lastLoggedRef = useRef(0);
+    const streamRef = useRef(null);
 
     useEffect(() => {
+        let isMounted = true;
         let animationFrameId;
 
         const initializeTracker = async () => {
@@ -21,13 +24,19 @@ export const useGazeTracker = (userId) => {
 
             if (navigator.mediaDevices.getUserMedia) {
                 const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+                streamRef.current = stream;
                 if (videoRef.current) videoRef.current.srcObject = stream;
             }
+            if (!isMounted) return;
             setIsTracking(true);
             detectGaze();
         };
 
         const detectGaze = async () => {
+            if (videoRef.current && !videoRef.current.srcObject && streamRef.current) {
+                videoRef.current.srcObject = streamRef.current;
+            }
+
             if (videoRef.current && detectorRef.current && videoRef.current.readyState === 4) {
                 const faces = await detectorRef.current.estimateFaces(videoRef.current);
 
@@ -41,7 +50,6 @@ export const useGazeTracker = (userId) => {
                         const eyeCenter = (leftEye.x + rightEye.x) / 2;
                         const horizontalOffset = nose.x - eyeCenter;
 
-                        // Threshold set to 30 for better tolerance
                         if (Math.abs(horizontalOffset) > 30) {
                             handleViolation("gaze_diversion");
                         }
@@ -50,33 +58,34 @@ export const useGazeTracker = (userId) => {
                     handleViolation("absence_detected");
                 }
             }
-            animationFrameId = requestAnimationFrame(detectGaze);
+            if (isMounted) {
+                animationFrameId = requestAnimationFrame(detectGaze);
+            }
         };
 
         const handleViolation = (type) => {
             const now = Date.now();
-            if (now - lastLoggedRef.current > 5000) { // 5-second cooldown
+            if (now - lastLoggedRef.current > 5000) {
                 setGazeViolations(v => v + 1);
                 logPenalty(type);
                 lastLoggedRef.current = now;
             }
         };
 
+        // Issue 3 Fixed: Using centralized API
         const logPenalty = async (type) => {
             try {
-                await fetch('http://localhost:8000/session/penalty', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ user_id: userId, violation_type: type })
-                });
+                await logSessionPenalty({ user_id: userId, violation_type: type });
             } catch (e) { console.error("Penalty failed:", e); }
         };
 
         initializeTracker();
+        const currentVideoRef = videoRef.current;
         return () => {
+            isMounted = false;
             cancelAnimationFrame(animationFrameId);
-            if (videoRef.current?.srcObject) {
-                videoRef.current.srcObject.getTracks().forEach(t => t.stop());
+            if (currentVideoRef?.srcObject) {
+                currentVideoRef.srcObject.getTracks().forEach(t => t.stop());
             }
         };
     }, [userId]);

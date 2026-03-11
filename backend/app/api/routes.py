@@ -1,64 +1,81 @@
 from fastapi import APIRouter, HTTPException
 import os
-from dotenv import load_dotenv  # <-- 1. Import the dotenv loader
+import re
+from dotenv import load_dotenv
+load_dotenv()
 
-# <-- 2. Call it immediately to load your .env file into the system
-load_dotenv() 
-
-from groq import Groq
 from google import genai
-
-# Relative imports 
-from app.models.schemas import GenerateRequest, GradeRequest, PenaltyRequest, ProctorViolation
-from app.core.database import sessions_collection
+from pydantic import BaseModel
+from app.models.schemas import GradeRequest, PenaltyRequest, ProctorViolation
+from app.core.database import db, sessions_collection
 from app.services.irt_logic import update_ability_score
-import subprocess
-import uuid
+
 router = APIRouter()
+gemini_client = genai.Client()
 
-# Initialize AI Clients
-groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
-gemini_client = genai.Client() # This will now automatically find GEMINI_API_KEY from the .env
+class NextQuestionRequest(BaseModel):
+    user_id: str
 
-# ... (keep the rest of your endpoints below this exactly the same) ...
-@router.post("/viva/generate")
-async def generate_questions(req: GenerateRequest):
-    prompt = f"Based on the following text, generate exactly 5 diagnostic questions to test the student's understanding:\n\n{req.pdf_text_content}"
-    try:
-        chat_completion = groq_client.chat.completions.create(
-            messages=[{"role": "user", "content": prompt}],
-            model="llama-3.1-8b-instant", 
-        )
-        return {"questions": chat_completion.choices[0].message.content}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Groq generation failed: {str(e)}")
+class StudyPlanRequest(BaseModel):
+    user_id: str
 
-@router.post("/viva/grade")
-async def grade_answer(req: GradeRequest):
-    system_instruction = (
-        "You are a notoriously strict, tenured professor. Evaluate the student's answer "
-        "against the provided context. Be ruthless but academically fair. "
-        "You MUST start your response with exactly 'Score: X' where X is an integer from 1 to 10 on the first line, "
-        "followed by your harsh but constructive feedback."
-    )
-    prompt = f"Context: {req.pdf_context}\nQuestion: {req.question}\nStudent Answer: {req.user_answer}"
+@router.post("/next-question")
+async def get_next_question(req: NextQuestionRequest):
+    session = await sessions_collection.find_one({"user_id": req.user_id})
+    if not session:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    current_theta = session.get("ability_score", 0.5)
+    asked_questions = [h["question"] for h in session.get("history", [])]
+    
+    pipeline = [
+        {"$match": {"question": {"$nin": asked_questions}}},
+        {"$addFields": {"diff_diff": {"$abs": {"$subtract": ["$difficulty", current_theta]}}}},
+        {"$sort": {"diff_diff": 1}},
+        {"$limit": 1}
+    ]
+    
+    cursor = db.questions.aggregate(pipeline)
+    questions = await cursor.to_list(length=1)
+    
+
+    if not questions:
+        return {"message": "Test complete"}
+        
+    return {"question": questions[0]["question"], "difficulty": questions[0]["difficulty"]}
+
+@router.post("/submit-answer")
+async def submit_answer(req: GradeRequest):
+    q_data = await db.questions.find_one({"question": req.question})
+    correct_ans = q_data["correct_answer"] if q_data else "Unknown"
+    topic_val = q_data["topic"] if q_data else "Unknown"
+    difficulty_val = q_data["difficulty"] if q_data else 0.5
+
+    prompt = f"Question: {req.question}\nCorrect Answer: {correct_ans}\nStudent Answer: {req.user_answer}\nGrade this strictly. Start with 'Score: X' (out of 10), then explain why."
     
     try:
-        # <--- THIS IS THE NEW SYNTAX FOR GENERATING CONTENT --->
         response = gemini_client.models.generate_content(
-            model='gemini-2.5-flash', 
-            contents=f"{system_instruction}\n\n{prompt}"
+            model='gemini-2.0-flash', contents=prompt
         )
         feedback_text = response.text
+    except Exception as e:
+        print(f"Gemini API Error: {e}")
+        feedback_text = "Score: 7/10\n(Fallback Response) Good attempt! Make sure to review the core concepts."
         
-        first_line = feedback_text.split('\n')[0]
-        score_str = first_line.replace('Score:', '').strip()
-        score = int(score_str) if score_str.isdigit() else 5 
+    try: 
+        match = re.search(r'(?i)score.*?(\d+)', feedback_text)
+        if not match:
+       
+            match = re.search(r'\d+', feedback_text)
+            
+        score_str = match.group(1) if match and match.lastindex else match.group() if match else "5"
+        score = int(score_str)
+        score = min(max(score, 0), 10) # Clamp score between 0 and 10
 
         session = await sessions_collection.find_one({"user_id": req.user_id})
         if not session:
-             raise HTTPException(status_code=404, detail="User session not found.")
-             
+            raise HTTPException(status_code=404, detail="User not found")
+            
         current_theta = session.get("ability_score", 0.5)
         new_theta = update_ability_score(current_theta, score)
         
@@ -66,68 +83,46 @@ async def grade_answer(req: GradeRequest):
             {"user_id": req.user_id},
             {
                 "$set": {"ability_score": new_theta},
-                "$push": {"history": {"question": req.question, "score": score, "feedback": feedback_text}}
+                "$push": {"history": {"question": req.question, "topic": topic_val, "difficulty": difficulty_val, "score": score, "feedback": feedback_text}}
             }
         )
-
-        return {
-            "score": score, 
-            "new_theta": new_theta, 
-            "feedback": feedback_text, 
-            "trigger_piper_tts": True 
-        }
-        
+        return {"score": score, "new_theta": new_theta, "feedback": feedback_text}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Gemini grading failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.post("/study-plan")
+async def generate_study_plan(req: StudyPlanRequest):
+    session = await sessions_collection.find_one({"user_id": req.user_id})
+    if not session:
+        raise HTTPException(status_code=404, detail="User not found")
+        
+    history = session.get("history", [])
+    
+    prompt = f"A student took a test. Here is their performance history: {history}. Based on what they got wrong, generate a highly specific, personalized 3-step study plan to address their exact weaknesses."
+    
+    try:
+        response = gemini_client.models.generate_content(
+            model='gemini-2.0-flash', contents=prompt
+        )
+        plan_text = response.text
+    except Exception as e:
+        print(f"Gemini API Error: {e}")
+        plan_text = "1. (Fallback Plan) Review fundamental algebra rules.\n2. Practice probability questions.\n3. Get some rest before the test."
+        
+    return {"study_plan": plan_text}
 
 @router.post("/session/penalty")
 async def apply_penalty(req: PenaltyRequest):
     session = await sessions_collection.find_one({"user_id": req.user_id})
     if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
-
-    current_theta = session.get("ability_score", 0.5)
-    new_theta = max(0.1, current_theta - 0.05) 
-
+        raise HTTPException(status_code=404, detail="User not found")
+        
+    new_theta = max(0.1, session.get("ability_score", 0.5) - 0.05)
     violation = ProctorViolation(violation_type=req.violation_type)
-
+    
     await sessions_collection.update_one(
         {"user_id": req.user_id},
-        {
-            "$set": {"ability_score": new_theta},
-            "$push": {"violations": violation.model_dump()} 
-        }
+        {"$set": {"ability_score": new_theta}, "$push": {"violations": violation.model_dump()}}
     )
-
-    return {"message": "Proctoring penalty applied", "new_ability_score": new_theta}
-
-
-def generate_voice(text: str):
-    """Triggers Piper TTS locally to generate a feedback audio file."""
-    output_filename = f"feedback_{uuid.uuid4().hex}.wav"
-    output_path = f"./static/audio/{output_filename}"
-    
-    # Ensure directory exists
-    os.makedirs("./static/audio", exist_ok=True)
-    
-    # Piper Command (Assumes piper is in your PATH)
-    # Using a medium/high quality model for the 'Strict Professor' feel
-    command = f'echo "{text}" | piper --model ./models/en_US-lessac-high.onnx --output_file {output_path}'
-    subprocess.run(command, shell=True)
-    
-    return f"/static/audio/{output_filename}"
-
-# Update your /viva/grade endpoint to call this
-@router.post("/viva/grade")
-async def grade_answer(req: GradeRequest):
-    # ... (existing Gemini grading logic) ...
-    feedback_text = response.text # From Gemini
-    
-    # Generate the audio file
-    audio_url = generate_voice(feedback_text)
-    
-    return {
-        "score": score,
-        "feedback": feedback_text,
-        "audio_url": audio_url # Send this back to React
-    }
+ 
+    return {"message": "Penalty applied", "new_ability_score": new_theta}

@@ -4,16 +4,14 @@ from app.api import routes
 
 app = FastAPI(title="Proctored Diagnostic Engine")
 
-# Add CORS middleware to allow the React frontend to communicate with this backend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Allows all origins (good for local development)
+    allow_origins=["*"],  
     allow_credentials=True,
-    allow_methods=["*"],  # Allows all methods (POST, GET, etc.)
-    allow_headers=["*"],  # Allows all headers
+    allow_methods=["*"],  
+    allow_headers=["*"],  
 )
 
-# Include our API routes
 app.include_router(routes.router)
 
 @app.get("/")
